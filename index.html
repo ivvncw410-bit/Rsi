@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>即時股票分析器 (RSI / MACD / 阻力線)</title>
+  <script src="https://unpkg.com/lightweight-charts@4.1.1/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #131a26;
+      --border: #232d40;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #2f81f7;
+      --green: #26a69a;
+      --red: #ef5350;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      padding: 14px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      padding: 12px 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+    }
+    .toolbar label { font-size: 13px; color: var(--muted); }
+    select, button {
+      background: #1c2536;
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      font-weight: 600;
+    }
+    button.active {
+      background: var(--green);
+      border-color: var(--green);
+      color: #fff;
+    }
+    .stats {
+      margin-left: auto;
+      display: flex;
+      gap: 16px;
+      font-size: 13px;
+      flex-wrap: wrap;
+    }
+    .stats span strong { color: #fff; }
+    .chart-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px;
+      margin-bottom: 10px;
+    }
+    .chart-title {
+      font-size: 12px;
+      color: var(--muted);
+      padding: 2px 6px 6px;
+      display: flex;
+      justify-content: space-between;
+    }
+    #mainChart { width: 100%; height: 380px; }
+    #macdChart { width: 100%; height: 150px; }
+    #rsiChart  { width: 100%; height: 150px; }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div>
+      <label for="symbolSelect">股票代碼：</label>
+      <select id="symbolSelect">
+        <option value="AAPL">AAPL (Apple)</option>
+        <option value="NVDA">NVDA (NVIDIA)</option>
+        <option value="0700.HK">0700.HK (騰訊控股)</option>
+        <option value="TSLA">TSLA (Tesla)</option>
+      </select>
+    </div>
+
+    <div>
+      <label for="lookbackSelect">阻力偵測窗口：</label>
+      <select id="lookbackSelect">
+        <option value="5" selected>5 根 K 線 (短線)</option>
+        <option value="10">10 根 K 線 (中線)</option>
+      </select>
+    </div>
+
+    <button id="reloadBtn" class="primary">重新生成數據</button>
+    <button id="liveBtn">▶ 即時模擬：關</button>
+
+    <div class="stats">
+      <span>最新價：<strong id="lastPrice">--</strong></span>
+      <span>RSI(14)：<strong id="lastRsi">--</strong></span>
+      <span>高位阻力：<strong id="highRes" style="color:#ff7b72;">--</strong></span>
+      <span>低位支撐：<strong id="lowSup" style="color:#3fb950;">--</strong></span>
+    </div>
+  </div>
+
+  <div class="chart-box">
+    <div class="chart-title">
+      <span>主圖：K 線 + EMA(20) + 高位阻力 / 低位支撐線</span>
+      <span>紅虛線 = 高位阻力 | 綠虛線 = 低位支撐</span>
+    </div>
+    <div id="mainChart"></div>
+  </div>
+
+  <div class="chart-box">
+    <div class="chart-title">
+      <span>副圖 1：MACD (12, 26, 9)</span>
+      <span id="macdSignalText">--</span>
+    </div>
+    <div id="macdChart"></div>
+  </div>
+
+  <div class="chart-box">
+    <div class="chart-title">
+      <span>副圖 2：RSI (14)</span>
+      <span>超買 70 / 超賣 30</span>
+    </div>
+    <div id="rsiChart"></div>
+  </div>
+
+  <script>
+    const basePrices = {
+      "AAPL": 235,
+      "NVDA": 148,
+      "0700.HK": 420,
+      "TSLA": 340
+    };
+
+    let candles = [];
+    let liveTimer = null;
+    let priceLines = [];
+
+    const chartOpts = (height) => ({
+      height,
+      layout: { background: { color: "#131a26" }, textColor: "#c9d1d9" },
+      grid: { vertLines: { color: "#1e2738" }, horzLines: { color: "#1e2738" } },
+      rightPriceScale: { borderColor: "#232d40" },
+      timeScale: { borderColor: "#232d40", timeVisible: true, secondsVisible: false }
+    });
+
+    const mainChart = LightweightCharts.createChart(document.getElementById("mainChart"), chartOpts(380));
+    const candleSeries = mainChart.addCandlestickSeries({
+      upColor: "#26a69a", downColor: "#ef5350",
+      borderUpColor: "#26a69a", borderDownColor: "#ef5350",
+      wickUpColor: "#26a69a", wickDownColor: "#ef5350"
+    });
+    const emaSeries = mainChart.addLineSeries({ color: "#f2cc60", lineWidth: 2, title: "EMA20" });
+
+    const macdChart = LightweightCharts.createChart(document.getElementById("macdChart"), chartOpts(150));
+    const macdHist = macdChart.addHistogramSeries();
+    const macdLine = macdChart.addLineSeries({ color: "#58a6ff", lineWidth: 1.5 });
+    const signalLine = macdChart.addLineSeries({ color: "#ffa657", lineWidth: 1.5 });
+
+    const rsiChart = LightweightCharts.createChart(document.getElementById("rsiChart"), chartOpts(150));
+    const rsiSeries = rsiChart.addLineSeries({ color: "#d2a8ff", lineWidth: 2 });
+
+    // 同步三個圖表時間軸
+    function syncCharts(src, targets) {
+      src.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+        if (!range) return;
+        targets.forEach((t) => t.timeScale().setVisibleLogicalRange(range));
+      });
+    }
+    syncCharts(mainChart, [macdChart, rsiChart]);
+    syncCharts(macdChart, [mainChart, rsiChart]);
+    syncCharts(rsiChart, [mainChart, macdChart]);
+
+    function generateInitialData(symbol, count = 120) {
+      let price = basePrices[symbol] || 100;
+      const startTime = Math.floor(Date.now() / 1000) - count * 300; // 5分鐘K線
+      const arr = [];
+      for (let i = 0; i < count; i++) {
+        const time = startTime + i * 300;
+        const vol = price * 0.008;
+        const open = price;
+        const close = Math.max(1, +(open + (Math.random() - 0.48) * vol * 2).toFixed(2));
+        const high = +(Math.max(open, close) + Math.random() * vol).toFixed(2);
+        const low = Math.max(0.5, +(Math.min(open, close) - Math.random() * vol).toFixed(2));
+        arr.push({ time, open, high, low, close });
+        price = close;
+      }
+      return arr;
+    }
+
+    function calcEMA(values, period) {
+      const k = 2 / (period + 1);
+      let ema = null;
+      return values.map((v) => {
+        ema = ema === null ? v : v * k + ema * (1 - k);
+        return ema;
+      });
+    }
+
+    function calcRSI(closes, period = 14) {
+      const res = [];
+      let avgGain = 0, avgLoss = 0;
+      for (let i = 0; i < closes.length; i++) {
+        if (i === 0) { res.push({ time: candles[i].time, value: 50 }); continue; }
+        const diff = closes[i] - closes[i - 1];
+        const gain = diff > 0 ? diff : 0;
+        const loss = diff < 0 ? -diff : 0;
+        if (i <= period) {
+          avgGain += gain / period;
+          avgLoss += loss / period;
+          res.push({ time: candles[i].time, value: 50 });
+        } else {
+          avgGain = (avgGain * (period - 1) + gain) / period;
+          avgLoss = (avgLoss * (period - 1) + loss) / period;
+          const rs = avgLoss === 0 ? 100 : avgGain / avgLoss;
+          const rsi = +(100 - 100 / (1 + rs)).toFixed(2);
+          res.push({ time: candles[i].time, value: rsi });
+        }
+      }
+      return res;
+    }
+
+    function calcMACD(closes) {
+      const ema12 = calcEMA(closes, 12);
+      const ema26 = calcEMA(closes, 26);
+      const macdArr = closes.map((_, i) => ema12[i] - ema26[i]);
+      const sigArr = calcEMA(macdArr, 9);
+      return candles.map((c, i) => {
+        const hist = +(macdArr[i] - sigArr[i]).toFixed(4);
+        return {
+          time: c.time,
+          macd: +macdArr[i].toFixed(4),
+          signal: +sigArr[i].toFixed(4),
+          hist: { value: hist, color: hist >= 0 ? "#26a69a" : "#ef5350" }
+        };
+      });
+    }
+
+    function findKeyLevels(data, lookback) {
+      const highs = [], lows = [];
+      for (let i = lookback; i < data.length - lookback; i++) {
+        let isHigh = true, isLow = true;
+        for (let j = i - lookback; j <= i + lookback; j++) {
+          if (data[j].high > data[i].high) isHigh = false;
+          if (data[j].low < data[i].low) isLow = false;
+        }
+        if (isHigh) highs.push(data[i].high);
+        if (isLow) lows.push(data[i].low);
+      }
+      const lastPrice = data[data.length - 1].close;
+      const resistance = highs.filter((h) => h >= lastPrice).slice(-2);
+      const support = lows.filter((l) => l <= lastPrice).slice(-2);
+      return {
+        resistance: resistance.length ? resistance : [Math.max(...data.slice(-20).map(d => d.high))],
+        support: support.length ? support : [Math.min(...data.slice(-20).map(d => d.low))]
+      };
+    }
+
+    function renderAll() {
+      const lookback = parseInt(document.getElementById("lookbackSelect").value, 10);
+      const closes = candles.map((c) => c.close);
+
+      candleSeries.setData(candles);
+
+      const ema20Vals = calcEMA(closes, 20);
+      emaSeries.setData(candles.map((c, i) => ({ time: c.time, value: +ema20Vals[i].toFixed(2) })));
+
+      const rsiData = calcRSI(closes, 14);
+      rsiSeries.setData(rsiData);
+
+      const macdData = calcMACD(closes);
+      macdLine.setData(macdData.map((d) => ({ time: d.time, value: d.macd })));
+      signalLine.setData(macdData.map((d) => ({ time: d.time, value: d.signal })));
+      macdHist.setData(macdData.map((d) => ({ time: d.time, ...d.hist })));
+
+      // 清除舊阻力/支撐線並重畫
+      priceLines.forEach((line) => candleSeries.removePriceLine(line));
+      priceLines = [];
+
+      const levels = findKeyLevels(candles, lookback);
+      levels.resistance.forEach((price) => {
+        priceLines.push(candleSeries.createPriceLine({
+          price, color: "#ff7b72", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "阻力"
+        }));
+      });
+      levels.support.forEach((price) => {
+        priceLines.push(candleSeries.createPriceLine({
+          price, color: "#3fb950", lineWidth: 1, lineStyle: 2, axisLabelVisible: true, title: "支撐"
+        }));
+      });
+
+      const lastC = candles[candles.length - 1];
+      const lastR = rsiData[rsiData.length - 1];
+      const lastM = macdData[macdData.length - 1];
+
+      document.getElementById("lastPrice").textContent = lastC.close.toFixed(2);
+      document.getElementById("lastRsi").textContent = lastR.value.toFixed(1);
+      document.getElementById("highRes").textContent = Math.max(...levels.resistance).toFixed(2);
+      document.getElementById("lowSup").textContent = Math.min(...levels.support).toFixed(2);
+      document.getElementById("macdSignalText").textContent =
+        lastM.macd >= lastM.signal ? "MACD 多頭 (快線在慢線上)" : "MACD 空頭 (快線在慢線下)";
+    }
+
+    function tickSimulation() {
+      const last = candles[candles.length - 1];
+      const step = last.close * 0.0025;
+      const nextClose = Math.max(0.5, +(last.close + (Math.random() - 0.49) * step * 2).toFixed(2));
+      const updatedLast = {
+        ...last,
+        close: nextClose,
+        high: Math.max(last.high, nextClose),
+        low: Math.min(last.low, nextClose)
+      };
+      candles[candles.length - 1] = updatedLast;
+      renderAll();
+    }
+
+    document.getElementById("reloadBtn").addEventListener("click", () => {
+      candles = generateInitialData(document.getElementById("symbolSelect").value);
+      renderAll();
+    });
+
+    document.getElementById("symbolSelect").addEventListener("change", () => {
+      candles = generateInitialData(document.getElementById("symbolSelect").value);
+      renderAll();
+    });
+
+    document.getElementById("lookbackSelect").addEventListener("change", renderAll);
+
+    document.getElementById("liveBtn").addEventListener("click", (e) => {
+      if (liveTimer) {
+        clearInterval(liveTimer);
+        liveTimer = null;
+        e.target.textContent = "▶ 即時模擬：關";
+        e.target.classList.remove("active");
+      } else {
+        liveTimer = setInterval(tickSimulation, 1500);
+        e.target.textContent = "⏸ 即時模擬：開";
+        e.target.classList.add("active");
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      const w = document.getElementById("mainChart").clientWidth;
+      mainChart.applyOptions({ width: w });
+      macdChart.applyOptions({ width: w });
+      rsiChart.applyOptions({ width: w });
+    });
+
+    candles = generateInitialData(document.getElementById("symbolSelect").value);
+    renderAll();
+  </script>
+</body>
+</html>
